@@ -36,6 +36,77 @@ if hidpp_build_frame 16 255 0 0 1 2 3 4 5 6 7 >/dev/null 2>&1; then
     fail=$((fail+1)); echo 'FAIL: oversize frame accepted'
 else pass=$((pass+1)); fi
 
+# A Unix datagram socket preserves write boundaries like hidraw. Verify that
+# every shared fixture is sent as exactly one report, including zero padding.
+# Linux uses GNU dd; the other platforms only run the pure Bash helpers.
+if [ "$(uname -s)" = Linux ]; then
+    if python3 - "$here/../linux/mxswitch.sh" "$here/fixtures/frames.json" <<'PY'
+import json
+import socket
+import subprocess
+import sys
+
+script, fixtures = sys.argv[1:]
+with open(fixtures) as f:
+    frames = json.load(f)["frames"]
+
+for frame in frames:
+    sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    with sender, receiver:
+        args = [frame[k] for k in ("report_id", "device_index",
+                                    "feature_index", "function")] + frame["params"]
+        subprocess.run(
+            ["bash", "-c", 'source "$1"; hidpp_send "${@:2}"',
+             "bash", script, str(sender.fileno()), *map(str, args)],
+            pass_fds=(sender.fileno(),), check=True, timeout=5)
+        receiver.setblocking(False)
+        actual = receiver.recv(64)
+        expected = bytes.fromhex(frame["hex"])
+        if actual != expected:
+            raise AssertionError((frame["name"], actual.hex(), frame["hex"]))
+        try:
+            extra = receiver.recv(64)
+        except BlockingIOError:
+            continue
+        raise AssertionError((frame["name"], "extra write", extra.hex()))
+
+# Also exercise the real request/reply path with a simulated root reply.
+sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+with sender, receiver:
+    receiver.settimeout(5)
+    reply = bytes.fromhex("11ff000a0a000400000000000000000000000000")
+    with subprocess.Popen(
+        ["bash", "-c", 'source "$1"; hidpp_call "$2" 17 255 0 0 24 20 0',
+         "bash", script, str(sender.fileno())],
+        pass_fds=(sender.fileno(),), stdout=subprocess.PIPE, text=True,
+    ) as proc:
+        try:
+            request = receiver.recv(64)
+            expected = bytes.fromhex(frames[0]["hex"])
+            if request != expected:
+                raise AssertionError(("root request", request.hex(), expected.hex()))
+            receiver.send(reply)
+            output, _ = proc.communicate(timeout=5)
+            if proc.returncode or output != reply.hex():
+                raise AssertionError(("root reply", proc.returncode, output))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+# Transport errors must not be reported as successful writes.
+result = subprocess.run(
+    ["bash", "-c", 'source "$1"; exec 7>/dev/full; hidpp_send 7 17 255 0 0 24 20 0',
+     "bash", script], stderr=subprocess.DEVNULL, timeout=5)
+if result.returncode == 0:
+    raise AssertionError("failed write reported success")
+PY
+    then
+        pass=$((pass+1))
+    else
+        fail=$((fail+1)); echo 'FAIL: HID++ report must be written as one datagram'
+    fi
+fi
+
 # --- config -----------------------------------------------------------------
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
