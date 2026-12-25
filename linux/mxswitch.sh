@@ -142,19 +142,13 @@ logitech_hidraws() {
                   ${kbds[@]+"${kbds[@]}"}
 }
 
-# Write one complete HID++ packet. Prefer a single system call to avoid
-# split writes on Bluetooth HID devices. Retain printf for systems without
-# Python 3.
+# hidraw treats each write as a complete report. Bash printf can split its
+# output, so collect a full report in dd before writing to the device.
+# Use GNU coreutils (already required), not an additional runtime.
 hidpp_write_packet() {
     local fd=$1 hex=$2 esc="" i
-
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import os,sys; data=bytes.fromhex(sys.argv[1]); n=os.write(1,data); sys.exit(0 if n == len(data) else 1)' "$hex" >&"$fd"
-        return $?
-    fi
-
     for (( i=0; i<${#hex}; i+=2 )); do esc+="\\x${hex:i:2}"; done
-    printf '%b' "$esc" >&"$fd"
+    printf '%b' "$esc" | dd bs="$(( ${#hex} / 2 ))" count=1 iflag=fullblock status=none >&"$fd"
 }
 
 # hidpp_send <fd> <report_id> <dev_idx> <feature_idx> <function> [params...]
