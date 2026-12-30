@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # mxswitch.sh - switch a Logitech Easy-Switch device to another channel.
-# Linux only. Needs nothing but bash, coreutils and read/write access to hidraw.
+# Linux only. Needs bash, coreutils, the helper below and read/write access to hidraw.
+# Build once from the repo root: cc -O2 -o linux/mxswitch-write linux/mxswitch-write.c
+# Install mxswitch-write beside this script.
 #
 #   ./mxswitch.sh --info      show channels and which one is active
 #   ./mxswitch.sh --status    --info plus battery and firmware
@@ -142,19 +144,10 @@ logitech_hidraws() {
                   ${kbds[@]+"${kbds[@]}"}
 }
 
-# Write one complete HID++ packet. Prefer a single system call to avoid
-# split writes on Bluetooth HID devices. Retain printf for systems without
-# Python 3.
+# Each write is a separate hidraw report, even after a short write.
+HIDPP_WRITER="$(dirname -- "${BASH_SOURCE[0]}")/mxswitch-write"
 hidpp_write_packet() {
-    local fd=$1 hex=$2 esc="" i
-
-    if command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import os,sys; data=bytes.fromhex(sys.argv[1]); n=os.write(1,data); sys.exit(0 if n == len(data) else 1)' "$hex" >&"$fd"
-        return $?
-    fi
-
-    for (( i=0; i<${#hex}; i+=2 )); do esc+="\\x${hex:i:2}"; done
-    printf '%b' "$esc" >&"$fd"
+    "$HIDPP_WRITER" "$2" >&"$1"
 }
 
 # hidpp_send <fd> <report_id> <dev_idx> <feature_idx> <function> [params...]
@@ -487,6 +480,10 @@ main() {
 
     if [ -z "$mode" ] && [ -z "$channel" ]; then usage; exit 2; fi
 
+    if [ ! -x "$HIDPP_WRITER" ]; then
+        echo "Missing $HIDPP_WRITER. Build mxswitch-write as described in the script header." >&2
+        exit 1
+    fi
     if ! find_device "$want_all" ${want_name[@]+"${want_name[@]}"}; then
         echo "No Logitech device supporting ChangeHost found." >&2
         echo "Click the mouse to wake it; check hidraw permissions (see header)." >&2
